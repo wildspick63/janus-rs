@@ -1,0 +1,15 @@
+# Rust build output
+/target/
+target/
+
+# Local runtime data / secrets
+/data/
+.env
+
+# SQLite databases
+*.db
+*.db-shm
+*.db-wal
+
+# OS noise
+.DS_Store
