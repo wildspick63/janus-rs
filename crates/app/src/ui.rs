@@ -85,7 +85,7 @@ impl JanusApp {
             onboard_provider_name: "Groq (OpenAI-compatible)".to_string(),
             onboard_base_url: "https://api.groq.com/openai/v1".to_string(),
             onboard_auth_ref: "env:GROQ_API_KEY".to_string(),
-            onboard_model_id: "llama-3.1-8b-instant".to_string(),
+            onboard_model_id: "openai/gpt-oss-20b".to_string(),
             new_vault_name: String::new(),
             new_secret_vault_id: String::new(),
             new_secret_label: String::new(),
@@ -256,6 +256,15 @@ impl JanusApp {
             self.status_line = format!("Provider saved, but model save failed: {e}");
             self.refresh();
             return;
+        }
+
+        // Auto-assign to orchestrator when it has no model yet (keeps first-run functional).
+        if let Ok(agents) = self.db.list_agents() {
+            if let Some(orch) = agents.iter().find(|a| a.name.eq_ignore_ascii_case("orchestrator")) {
+                if orch.model_id.is_none() {
+                    let _ = self.db.update_agent_model(&orch.id, Some(&provider.id), Some(&model.id));
+                }
+            }
         }
 
         let _ = self.db.insert_event(&EventRecord::new(
@@ -740,7 +749,7 @@ impl JanusApp {
                     ui.label("Model ID");
                     ui.add(
                         egui::TextEdit::singleline(&mut self.onboard_model_id)
-                            .hint_text("llama-3.1-8b-instant")
+                            .hint_text("openai/gpt-oss-20b")
                             .desired_width(420.0),
                     );
                     ui.end_row();
@@ -1500,10 +1509,8 @@ fn call_openai_compatible(
             if let Some(env_name) = auth_ref.strip_prefix("env:") {
                 let env_name = env_name.trim();
                 if !env_name.is_empty() {
-                    if let Ok(value) = std::env::var(env_name) {
-                        if !value.trim().is_empty() {
-                            req = req.set("Authorization", &format!("Bearer {}", value.trim()));
-                        }
+                    if let Some(value) = env_or_dotenv(env_name) {
+                        req = req.set("Authorization", &format!("Bearer {}", value));
                     }
                 }
             }
@@ -1551,26 +1558,28 @@ fn call_openai_compatible(
     ))
 }
 
-fn resolve_voice_api_key() -> Result<String, String> {
-    if let Ok(v) = std::env::var("GROQ_API_KEY") {
+fn env_or_dotenv(name: &str) -> Option<String> {
+    if let Ok(v) = std::env::var(name) {
         let t = v.trim().to_string();
         if !t.is_empty() {
-            return Ok(t);
+            return Some(t);
         }
     }
-    // fallback: read ./.env in current dir
-    if let Ok(content) = std::fs::read_to_string(".env") {
-        for line in content.lines() {
-            let line = line.trim();
-            if let Some(rest) = line.strip_prefix("GROQ_API_KEY=") {
-                let val = rest.trim().trim_matches('"').trim_matches('\'').to_string();
-                if !val.is_empty() {
-                    return Ok(val);
-                }
+    let content = std::fs::read_to_string(".env").ok()?;
+    for line in content.lines() {
+        let line = line.trim();
+        if let Some(rest) = line.strip_prefix(&format!("{name}=")) {
+            let val = rest.trim().trim_matches('"').trim_matches('\'').to_string();
+            if !val.is_empty() {
+                return Some(val);
             }
         }
     }
-    Err("GROQ_API_KEY not found (set env or .env)".to_string())
+    None
+}
+
+fn resolve_voice_api_key() -> Result<String, String> {
+    env_or_dotenv("GROQ_API_KEY").ok_or_else(|| "GROQ_API_KEY not found (set env or .env)".to_string())
 }
 
 fn record_and_transcribe_groq(api_key: &str, seconds: u32) -> Result<String, String> {

@@ -124,6 +124,15 @@ impl Db {
         Ok(())
     }
 
+    pub fn update_agent_model(&self, id: &str, provider_id: Option<&str>, model_id: Option<&str>) -> Result<()> {
+        let conn = self.conn.lock().expect("db lock");
+        conn.execute(
+            "UPDATE agents SET provider_id=?2, model_id=?3 WHERE id=?1",
+            params![id, provider_id, model_id],
+        )?;
+        Ok(())
+    }
+
     pub fn list_tasks(&self) -> Result<Vec<TaskRun>> {
         let conn = self.conn.lock().expect("db lock");
         let mut stmt = conn.prepare("SELECT id,workspace_id,agent_id,title,prompt,status,output,error,created_at,finished_at FROM task_runs ORDER BY created_at DESC LIMIT 200")?;
