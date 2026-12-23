@@ -55,6 +55,8 @@ pub struct JanusApp {
     // Selection / detail
     selected_task_id: Option<String>,
     selected_agent_id: Option<String>,
+    selected_agent_tasks: Vec<TaskRun>,
+    selected_agent_events: Vec<EventRecord>,
 }
 
 impl JanusApp {
@@ -93,6 +95,8 @@ impl JanusApp {
             link_vault_id: String::new(),
             selected_task_id: None,
             selected_agent_id: None,
+            selected_agent_tasks: Vec::new(),
+            selected_agent_events: Vec::new(),
         };
         app.bootstrap_groq_if_available();
         app.refresh();
@@ -155,6 +159,13 @@ impl JanusApp {
             && !self.vaults.iter().any(|v| v.id == self.link_vault_id)
         {
             self.link_vault_id.clear();
+        }
+        if let Some(agent_id) = self.selected_agent_id.clone() {
+            self.selected_agent_tasks = self.db.list_tasks_for_agent(&agent_id, 20).unwrap_or_default();
+            self.selected_agent_events = self.db.list_events_for_agent(&agent_id, 30).unwrap_or_default();
+        } else {
+            self.selected_agent_tasks.clear();
+            self.selected_agent_events.clear();
         }
         self.last_refresh = Some(Instant::now());
     }
@@ -1215,7 +1226,11 @@ impl JanusApp {
                                 .stroke(egui::Stroke::new(1.0, Color32::from_rgb(55, 60, 72)));
                             frame.show(ui, |ui| {
                                 ui.horizontal(|ui| {
-                                    ui.label(RichText::new(&agent.name).strong().size(16.0));
+                                    let is_selected = self.selected_agent_id.as_deref() == Some(agent.id.as_str());
+                                    if ui.selectable_label(is_selected, RichText::new(&agent.name).strong().size(16.0)).clicked() {
+                                        self.selected_agent_id = Some(agent.id.clone());
+                                        self.refresh();
+                                    }
                                     ui.with_layout(
                                         egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {
@@ -1402,6 +1417,55 @@ impl JanusApp {
                                         });
                                 }
                             }
+                        }
+
+                        // Selected agent sidebar/detail (thinking/output/logs)
+                        ui.add_space(10.0);
+                        ui.separator();
+                        ui.add_space(4.0);
+                        ui.label(RichText::new("Selected Agent / Output").strong());
+                        if let Some(agent) = self.selected_agent() {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(RichText::new(&agent.name).strong());
+                                status_badge(ui, &agent.status);
+                                if let Some(model) = &agent.model_id {
+                                    ui.label(RichText::new(format!("model: {model}")).small().color(Color32::from_rgb(150, 190, 230)));
+                                }
+                            });
+                            let linked: Vec<String> = self.agent_vault_links.iter()
+                                .filter(|l| l.agent_id == agent.id)
+                                .filter_map(|l| self.vaults.iter().find(|v| v.id == l.vault_id).map(|v| v.name.clone()))
+                                .collect();
+                            if !linked.is_empty() {
+                                ui.label(RichText::new(format!("vault access: {}", linked.join(", "))).small().color(Color32::from_rgb(150, 180, 230)));
+                            }
+                            ui.add_space(4.0);
+                            ui.label(RichText::new("Recent output / thinking").small().color(Color32::from_rgb(170,170,170)));
+                            egui::ScrollArea::vertical().id_salt("agent_output_scroll").max_height(140.0).show(ui, |ui| {
+                                if self.selected_agent_tasks.is_empty() {
+                                    ui.label(RichText::new("No tasks for this agent yet.").small().color(Color32::from_rgb(140,140,140)));
+                                }
+                                for t in &self.selected_agent_tasks {
+                                    ui.label(RichText::new(format!("[{}] {}", task_status_label(&t.status), t.title)).small().strong());
+                                    if let Some(out) = &t.output {
+                                        ui.label(RichText::new(truncate_for_status(out, 500)).small());
+                                    } else if let Some(err) = &t.error {
+                                        ui.label(RichText::new(format!("error: {}", truncate_for_status(err, 300))).small().color(Color32::from_rgb(230,110,110)));
+                                    } else {
+                                        ui.label(RichText::new("(no output yet)").small().color(Color32::from_rgb(140,140,140)));
+                                    }
+                                    ui.add_space(2.0);
+                                }
+                            });
+                            ui.add_space(4.0);
+                            ui.label(RichText::new("Recent logs").small().color(Color32::from_rgb(170,170,170)));
+                            egui::ScrollArea::vertical().id_salt("agent_logs_scroll").max_height(100.0).show(ui, |ui| {
+                                for ev in &self.selected_agent_events {
+                                    ui.label(RichText::new(format!("{} [{}] {}", ev.created_at.format("%H:%M:%S"), ev.level, ev.message)).small());
+                                }
+                            });
+                        } else {
+                            ui.label(RichText::new("Select an agent to see output/logs.").color(Color32::from_rgb(140,140,140)));
                         }
                     });
             });

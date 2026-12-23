@@ -1,0 +1,35 @@
+[Unit]
+Description=Janus RS Node
+Documentation=file:/opt/janus-rs/README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Run as a dedicated unprivileged user (create on target host).
+User=janus
+Group=janus
+WorkingDirectory=/opt/janus-rs
+
+# Environment file holds runtime config (API keys, node role, peers, etc.).
+# Do NOT commit secrets; create /etc/janus-rs/janus-rs.env on the host.
+EnvironmentFile=-/etc/janus-rs/janus-rs.env
+
+# Placeholder command for headless/node mode. Adjust binary name/args as needed.
+ExecStart=/opt/janus-rs/janus-rs node --config /etc/janus-rs/config.toml
+
+Restart=on-failure
+RestartSec=5
+# Allow clean shutdown.
+KillSignal=SIGINT
+TimeoutStopSec=30
+
+# Basic hardening (tune per deployment).
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/janus-rs/var
+
+[Install]
+WantedBy=multi-user.target
