@@ -1,0 +1,155 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Agent Orchestrator — Swarm Board</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <div class="app">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">
+          <span></span><span></span><span></span><span></span>
+          <span></span><span class="b"></span><span></span><span></span>
+          <span></span><span></span><span></span><span></span>
+          <span></span><span></span><span></span><span class="b"></span>
+        </div>
+        <div>
+          <div class="brand-name">AGENT ORCHESTRATOR</div>
+          <div class="brand-sub">SWARM BOARD / CONTROL PLANE</div>
+        </div>
+      </div>
+      <div class="topbar-right">
+        <div class="health" id="health-indicator">
+          <span class="dot dot-muted" id="health-dot"></span>
+          <span id="health-text">connecting</span>
+        </div>
+        <div class="clock" id="clock"></div>
+      </div>
+    </header>
+
+    <section class="stats">
+      <div class="stat">
+        <div class="stat-label">AGENTS</div>
+        <div class="stat-value" id="stat-agents">0</div>
+        <div class="stat-meta" id="stat-agents-meta">0 running / 0 idle</div>
+      </div>
+      <div class="stat">
+        <div class="stat-label">TASKS</div>
+        <div class="stat-value" id="stat-tasks">0</div>
+        <div class="stat-meta" id="stat-tasks-meta">0 done / 0 failed</div>
+      </div>
+      <div class="stat">
+        <div class="stat-label">PROVIDERS</div>
+        <div class="stat-value" id="stat-providers">0</div>
+        <div class="stat-meta">registered</div>
+      </div>
+      <div class="stat">
+        <div class="stat-label">HARNESSES</div>
+        <div class="stat-value" id="stat-harnesses">0</div>
+        <div class="stat-meta">registered</div>
+      </div>
+    </section>
+
+    <main class="main">
+      <section class="panel panel-agents">
+        <div class="panel-head">
+          <div>
+            <div class="panel-title">AGENTS</div>
+            <div class="panel-sub">registered runtimes and assignments</div>
+          </div>
+          <button class="btn btn-ghost" id="btn-refresh" type="button">REFRESH</button>
+        </div>
+        <div class="agent-grid" id="agent-grid">
+          <div class="empty">No agents yet. Create one below.</div>
+        </div>
+      </section>
+
+      <section class="panel panel-tasks">
+        <div class="panel-head">
+          <div>
+            <div class="panel-title">TASK FEED</div>
+            <div class="panel-sub">orchestration and execution log</div>
+          </div>
+        </div>
+        <div class="task-list" id="task-list">
+          <div class="empty">No tasks yet.</div>
+        </div>
+      </section>
+    </main>
+
+    <section class="bottom">
+      <section class="panel">
+        <div class="panel-head">
+          <div>
+            <div class="panel-title">ORCHESTRATE</div>
+            <div class="panel-sub">route a prompt to an available agent</div>
+          </div>
+        </div>
+        <form id="form-orchestrate" class="form">
+          <label class="field">
+            <span>TITLE (OPTIONAL)</span>
+            <input type="text" id="orch-title" placeholder="e.g. Research competitor APIs" maxlength="120">
+          </label>
+          <label class="field">
+            <span>PROMPT</span>
+            <textarea id="orch-prompt" rows="4" placeholder="Describe the task for the swarm..." required></textarea>
+          </label>
+          <div class="form-row">
+            <button class="btn btn-primary" type="submit">DISPATCH TASK</button>
+            <span class="form-msg" id="orch-msg"></span>
+          </div>
+        </form>
+      </section>
+
+      <section class="panel">
+        <div class="panel-head">
+          <div>
+            <div class="panel-title">NEW AGENT</div>
+            <div class="panel-sub">register an agent definition</div>
+          </div>
+        </div>
+        <form id="form-agent" class="form">
+          <label class="field">
+            <span>NAME</span>
+            <input type="text" id="agent-name" placeholder="e.g. coder-1" required maxlength="80">
+          </label>
+          <label class="field">
+            <span>DESCRIPTION (OPTIONAL)</span>
+            <input type="text" id="agent-desc" placeholder="What this agent does" maxlength="200">
+          </label>
+          <label class="field">
+            <span>MODEL ID (OPTIONAL)</span>
+            <input type="text" id="agent-model" placeholder="provider/model reference">
+          </label>
+          <div class="form-row">
+            <button class="btn" type="submit">CREATE AGENT</button>
+            <span class="form-msg" id="agent-msg"></span>
+          </div>
+        </form>
+      </section>
+    </section>
+
+    <section class="panel panel-events">
+      <div class="panel-head">
+        <div>
+          <div class="panel-title">EVENT LOG</div>
+          <div class="panel-sub">live runtime events</div>
+        </div>
+        <div class="panel-sub" id="events-status">sse: connecting</div>
+      </div>
+      <div class="events" id="events-list">
+        <div class="empty">No events yet.</div>
+      </div>
+    </section>
+
+    <footer class="footer">
+      <span>janus-swarm / phase 1 scaffold</span>
+      <span id="footer-meta">local control plane</span>
+    </footer>
+  </div>
+  <script src="/app.js"></script>
+</body>
+</html>
