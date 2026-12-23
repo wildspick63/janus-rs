@@ -94,6 +94,7 @@ impl JanusApp {
             selected_task_id: None,
             selected_agent_id: None,
         };
+        app.bootstrap_groq_if_available();
         app.refresh();
         app
     }
@@ -275,6 +276,52 @@ impl JanusApp {
         ));
         self.status_line = format!("Provider '{name}' connected (BYOA). Model '{model_id}' saved.");
         self.refresh();
+    }
+
+    fn bootstrap_groq_if_available(&mut self) {
+        // Convenience: if user already set GROQ_API_KEY in env/.env, preconfigure Groq + model.
+        // This stores only env ref, never the secret.
+        if self.db.list_providers().ok().map(|v| !v.is_empty()).unwrap_or(false) {
+            return;
+        }
+        if env_or_dotenv("GROQ_API_KEY").is_none() {
+            return;
+        }
+        let provider = Provider::new(
+            "Groq (OpenAI-compatible)".to_string(),
+            ProviderKind::OpenAiCompatible,
+            Some("https://api.groq.com/openai/v1".to_string()),
+            Some("env:GROQ_API_KEY".to_string()),
+        );
+        if self.db.insert_provider(&provider).is_err() {
+            return;
+        }
+        let model = Model {
+            id: uuid::Uuid::new_v4().to_string(),
+            provider_id: provider.id.clone(),
+            model_id: "openai/gpt-oss-20b".to_string(),
+            display_name: "openai/gpt-oss-20b".to_string(),
+            context_window: None,
+            supports_tools: false,
+            supports_streaming: false,
+            availability: "api_key".to_string(),
+            enabled: true,
+        };
+        if self.db.insert_model(&model).is_err() {
+            return;
+        }
+        if let Ok(agents) = self.db.list_agents() {
+            if let Some(orch) = agents.iter().find(|a| a.name.eq_ignore_ascii_case("orchestrator")) {
+                let _ = self.db.update_agent_model(&orch.id, Some(&provider.id), Some(&model.id));
+            }
+        }
+        let _ = self.db.insert_event(&EventRecord::new(
+            None,
+            None,
+            "info",
+            "Bootstrap: GROQ_API_KEY detected; Groq provider/model preconfigured (env ref only)".to_string(),
+        ));
+        self.status_line = "Groq detected from env/.env (configured via env ref).".to_string();
     }
 
     fn dispatch_task(&mut self) {
