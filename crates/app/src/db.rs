@@ -294,6 +294,14 @@ impl Db {
         conn.execute("INSERT OR IGNORE INTO agent_vault_links (agent_id,vault_id) VALUES (?1,?2)", params![agent_id, vault_id])?;
         Ok(())
     }
+    pub fn unlink_agent_vault(&self, agent_id: &str, vault_id: &str) -> Result<()> {
+        let conn = self.conn.lock().expect("db lock");
+        conn.execute(
+            "DELETE FROM agent_vault_links WHERE agent_id=?1 AND vault_id=?2",
+            params![agent_id, vault_id],
+        )?;
+        Ok(())
+    }
     pub fn list_agent_vault_links(&self) -> Result<Vec<janus_core::AgentVaultLink>> {
         let conn = self.conn.lock().expect("db lock");
         let mut stmt = conn.prepare("SELECT agent_id,vault_id FROM agent_vault_links")?;
@@ -329,6 +337,66 @@ impl Db {
         let mut stmt = conn.prepare("SELECT id,vault_id,label,auth_ref,created_at FROM vault_secrets ORDER BY created_at DESC")?;
         let rows = stmt.query_map([], |r| Ok(janus_core::VaultSecret { id: r.get(0)?, vault_id: r.get(1)?, label: r.get(2)?, auth_ref: r.get(3)?, created_at: parse_dt(&r.get::<_, String>(4)?) }))?;
         rows.collect::<std::result::Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    // --- chat ---
+    pub fn list_chat_messages(&self, agent_id: Option<&str>, limit: i64) -> Result<Vec<janus_core::ChatMessage>> {
+        let conn = self.conn.lock().expect("db lock");
+        if let Some(agent_id) = agent_id {
+            let mut stmt = conn.prepare("SELECT id,role,content,agent_id,created_at FROM chat_messages WHERE agent_id=?1 ORDER BY created_at DESC LIMIT ?2")?;
+            let rows = stmt.query_map(params![agent_id, limit], |r| Ok(janus_core::ChatMessage {
+                id: r.get(0)?, role: r.get(1)?, content: r.get(2)?, agent_id: r.get(3)?, created_at: parse_dt(&r.get::<_, String>(4)?)
+            }))?;
+            let mut v: Vec<_> = rows.collect::<std::result::Result<Vec<_>, _>>()?;
+            v.reverse();
+            Ok(v)
+        } else {
+            let mut stmt = conn.prepare("SELECT id,role,content,agent_id,created_at FROM chat_messages ORDER BY created_at DESC LIMIT ?1")?;
+            let rows = stmt.query_map(params![limit], |r| Ok(janus_core::ChatMessage {
+                id: r.get(0)?, role: r.get(1)?, content: r.get(2)?, agent_id: r.get(3)?, created_at: parse_dt(&r.get::<_, String>(4)?)
+            }))?;
+            let mut v: Vec<_> = rows.collect::<std::result::Result<Vec<_>, _>>()?;
+            v.reverse();
+            Ok(v)
+        }
+    }
+    pub fn insert_chat_message(&self, m: &janus_core::ChatMessage) -> Result<()> {
+        let conn = self.conn.lock().expect("db lock");
+        conn.execute("INSERT INTO chat_messages (id,role,content,agent_id,created_at) VALUES (?1,?2,?3,?4,?5)",
+            params![m.id, m.role, m.content, m.agent_id, m.created_at.to_rfc3339()])?;
+        Ok(())
+    }
+
+    // --- schedules ---
+    pub fn list_schedules(&self) -> Result<Vec<janus_core::Schedule>> {
+        let conn = self.conn.lock().expect("db lock");
+        let mut stmt = conn.prepare("SELECT id,name,prompt,agent_id,cron,enabled,last_run_at,created_at FROM schedules ORDER BY created_at DESC")?;
+        let rows = stmt.query_map([], |r| {
+            let last: Option<String> = r.get(6)?;
+            Ok(janus_core::Schedule { id: r.get(0)?, name: r.get(1)?, prompt: r.get(2)?, agent_id: r.get(3)?, cron: r.get(4)?, enabled: r.get::<_, i32>(5)? != 0, last_run_at: last.map(|s| parse_dt(&s)), created_at: parse_dt(&r.get::<_, String>(7)?) })
+        })?;
+        rows.collect::<std::result::Result<Vec<_>, _>>().map_err(Into::into)
+    }
+    pub fn insert_schedule(&self, s: &janus_core::Schedule) -> Result<()> {
+        let conn = self.conn.lock().expect("db lock");
+        conn.execute("INSERT INTO schedules (id,name,prompt,agent_id,cron,enabled,last_run_at,created_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+            params![s.id, s.name, s.prompt, s.agent_id, s.cron, s.enabled as i32, s.last_run_at.map(|d| d.to_rfc3339()), s.created_at.to_rfc3339()])?;
+        Ok(())
+    }
+    pub fn set_schedule_enabled(&self, id: &str, enabled: bool) -> Result<()> {
+        let conn = self.conn.lock().expect("db lock");
+        conn.execute("UPDATE schedules SET enabled=?2 WHERE id=?1", params![id, enabled as i32])?;
+        Ok(())
+    }
+    pub fn mark_schedule_run(&self, id: &str) -> Result<()> {
+        let conn = self.conn.lock().expect("db lock");
+        conn.execute("UPDATE schedules SET last_run_at=?2 WHERE id=?1", params![id, Utc::now().to_rfc3339()])?;
+        Ok(())
+    }
+    pub fn delete_schedule(&self, id: &str) -> Result<()> {
+        let conn = self.conn.lock().expect("db lock");
+        conn.execute("DELETE FROM schedules WHERE id=?1", params![id])?;
+        Ok(())
     }
 }
 

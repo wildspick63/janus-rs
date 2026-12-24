@@ -3,6 +3,7 @@ set -euo pipefail
 
 # install_vps.sh - Install Janus RS on Ubuntu ARM64 (Oracle Free VPS).
 # Usage: sudo ./scripts/install_vps.sh [BINARY_PATH] [CONFIG_DIR]
+# BINARY_PATH should be the release janus-app binary (copied as janus-rs).
 # Does NOT embed secrets. Provide runtime secrets via /etc/janus-rs/janus-rs.env.
 
 if [[ "${EUID:-$(id -u)}" -ne 0 ]]; then
@@ -10,7 +11,7 @@ if [[ "${EUID:-$(id -u)}" -ne 0 ]]; then
   exit 1
 fi
 
-BINARY_PATH="${1:-./dist/janus-rs-linux-arm64}"
+BINARY_PATH="${1:-./target/release/janus-app}"
 CONFIG_DIR="${2:-./deploy}"
 INSTALL_DIR="/opt/janus-rs"
 ENV_DIR="/etc/janus-rs"
@@ -48,11 +49,11 @@ fi
 if [[ ! -f "${ENV_DIR}/janus-rs.env" ]]; then
   cat > "${ENV_DIR}/janus-rs.env" <<'ENV'
 # /etc/janus-rs/janus-rs.env - runtime secrets/config (DO NOT COMMIT)
-# Example keys (set real values on the host):
-# JANUS_NODE_MODE=node
-# JANUS_BIND=0.0.0.0:9000
-# JANUS_API_KEY=
-# JANUS_PEERS=
+# Runtime env-ref secrets used by configured providers (set real values on host):
+# GROQ_API_KEY=
+# OPENAI_API_KEY=
+# GEMINI_API_KEY=
+# Schedules created in the GUI live in JANUS_DB_PATH; node mode executes due ones.
 ENV
   chown root:janus "${ENV_DIR}/janus-rs.env"
   chmod 0640 "${ENV_DIR}/janus-rs.env"

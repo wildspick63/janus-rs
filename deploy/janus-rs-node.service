@@ -15,8 +15,9 @@ WorkingDirectory=/opt/janus-rs
 # Do NOT commit secrets; create /etc/janus-rs/janus-rs.env on the host.
 EnvironmentFile=-/etc/janus-rs/janus-rs.env
 
-# Placeholder command for headless/node mode. Adjust binary name/args as needed.
-ExecStart=/opt/janus-rs/janus-rs node --config /etc/janus-rs/config.toml
+# Headless scheduler node mode (runs enabled schedules, no GUI).
+Environment=JANUS_DB_PATH=/opt/janus-rs/var/janus.db
+ExecStart=/opt/janus-rs/janus-rs node
 
 Restart=on-failure
 RestartSec=5

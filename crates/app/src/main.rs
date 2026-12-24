@@ -3,6 +3,7 @@ mod ui;
 
 use anyhow::Result;
 use eframe::egui;
+use std::sync::Arc;
 
 fn main() -> Result<()> {
     let db_path = std::env::var("JANUS_DB_PATH").unwrap_or_else(|_| default_db_path());
@@ -11,6 +12,13 @@ fn main() -> Result<()> {
     }
     let db = db::Db::open(&db_path)?;
     db.init()?;
+
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("node") {
+        let once = args.iter().any(|a| a == "--once");
+        ui::node_loop(Arc::new(db), once).map_err(|e| anyhow::anyhow!(e))?;
+        return Ok(());
+    }
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()

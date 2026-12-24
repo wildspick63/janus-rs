@@ -1,7 +1,7 @@
 use crate::db::Db;
 use eframe::egui::{self, Color32, RichText};
 use janus_core::{
-    Agent, AgentStatus, AgentVaultLink, EventRecord, Model, Provider, ProviderKind, TaskRun,
+    Agent, AgentStatus, AgentVaultLink, ChatMessage, EventRecord, Model, Provider, ProviderKind, Schedule, TaskRun,
     TaskStatus, Vault, VaultSecret,
 };
 use std::sync::Arc;
@@ -17,6 +17,8 @@ pub struct JanusApp {
     vaults: Vec<Vault>,
     vault_secrets: Vec<VaultSecret>,
     agent_vault_links: Vec<AgentVaultLink>,
+    schedules: Vec<Schedule>,
+    chat_messages: Vec<ChatMessage>,
     last_refresh: Option<Instant>,
     status_line: String,
 
@@ -52,11 +54,30 @@ pub struct JanusApp {
     new_secret_auth_ref: String,
     link_vault_id: String,
 
+    // Chat
+    chat_input: String,
+
+    // Schedule
+    new_schedule_name: String,
+    new_schedule_prompt: String,
+    new_schedule_agent_id: String,
+    new_schedule_every_mins: u64,
+
     // Selection / detail
     selected_task_id: Option<String>,
     selected_agent_id: Option<String>,
     selected_agent_tasks: Vec<TaskRun>,
     selected_agent_events: Vec<EventRecord>,
+
+    // View
+    right_tab: RightTab,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RightTab {
+    Tasks,
+    Chat,
+    Schedules,
 }
 
 impl JanusApp {
@@ -71,6 +92,8 @@ impl JanusApp {
             vaults: Vec::new(),
             vault_secrets: Vec::new(),
             agent_vault_links: Vec::new(),
+            schedules: Vec::new(),
+            chat_messages: Vec::new(),
             last_refresh: None,
             status_line: "Ready.".to_string(),
             show_new_agent_form: false,
@@ -93,10 +116,16 @@ impl JanusApp {
             new_secret_label: String::new(),
             new_secret_auth_ref: String::new(),
             link_vault_id: String::new(),
+            chat_input: String::new(),
+            new_schedule_name: String::new(),
+            new_schedule_prompt: String::new(),
+            new_schedule_agent_id: String::new(),
+            new_schedule_every_mins: 30,
             selected_task_id: None,
             selected_agent_id: None,
             selected_agent_tasks: Vec::new(),
             selected_agent_events: Vec::new(),
+            right_tab: RightTab::Tasks,
         };
         app.bootstrap_groq_if_available();
         app.refresh();
@@ -140,6 +169,10 @@ impl JanusApp {
             Ok(v) => self.agent_vault_links = v,
             Err(e) => self.status_line = format!("Refresh error (vault links): {e}"),
         }
+        match self.db.list_schedules() {
+            Ok(v) => self.schedules = v,
+            Err(e) => self.status_line = format!("Refresh error (schedules): {e}"),
+        }
 
         // keep selections valid
         if let Some(id) = &self.selected_agent_id {
@@ -163,9 +196,11 @@ impl JanusApp {
         if let Some(agent_id) = self.selected_agent_id.clone() {
             self.selected_agent_tasks = self.db.list_tasks_for_agent(&agent_id, 20).unwrap_or_default();
             self.selected_agent_events = self.db.list_events_for_agent(&agent_id, 30).unwrap_or_default();
+            self.chat_messages = self.db.list_chat_messages(Some(&agent_id), 120).unwrap_or_default();
         } else {
             self.selected_agent_tasks.clear();
             self.selected_agent_events.clear();
+            self.chat_messages = self.db.list_chat_messages(None, 120).unwrap_or_default();
         }
         self.last_refresh = Some(Instant::now());
     }
@@ -197,7 +232,19 @@ impl JanusApp {
         let mut agent = Agent::new(name.clone(), desc);
         let model = self.new_agent_model.trim();
         if !model.is_empty() {
-            agent.model_id = Some(model.to_string());
+            if let Some(m) = self
+                .models
+                .iter()
+                .find(|m| m.model_id == model || m.id == model)
+            {
+                agent.model_id = Some(m.model_id.clone());
+                agent.provider_id = Some(m.provider_id.clone());
+            } else {
+                agent.model_id = Some(model.to_string());
+                if self.providers.len() == 1 {
+                    agent.provider_id = Some(self.providers[0].id.clone());
+                }
+            }
         }
         match self.db.insert_agent(&agent) {
             Ok(()) => {
@@ -450,6 +497,41 @@ impl JanusApp {
         }
     }
 
+    fn assign_agent_model(&mut self, agent_id: &str, model_key: &str) {
+        let found = self
+            .models
+            .iter()
+            .find(|m| m.id == model_key || m.model_id == model_key)
+            .cloned();
+        let (provider_id, model_id) = if model_key.trim().is_empty() {
+            (None, None)
+        } else if let Some(m) = found {
+            (Some(m.provider_id), Some(m.model_id))
+        } else {
+            (None, Some(model_key.trim().to_string()))
+        };
+        match self
+            .db
+            .update_agent_model(agent_id, provider_id.as_deref(), model_id.as_deref())
+        {
+            Ok(()) => {
+                let _ = self.db.insert_event(&EventRecord::new(
+                    None,
+                    Some(agent_id.to_string()),
+                    "info",
+                    format!("Agent model set to {}", model_id.as_deref().unwrap_or("(none)")),
+                ));
+                self.status_line = format!(
+                    "Agent {} model -> {}",
+                    short_id(agent_id),
+                    model_id.as_deref().unwrap_or("(none)")
+                );
+                self.refresh();
+            }
+            Err(e) => self.status_line = format!("Failed to assign model: {e}"),
+        }
+    }
+
     fn dispatch_prompt_bar(&mut self) {
         let prompt = self.prompt_bar_text.trim().to_string();
         if prompt.is_empty() {
@@ -492,6 +574,7 @@ impl JanusApp {
             .chars()
             .take(60)
             .collect::<String>();
+        let _ = self.db.insert_chat_message(&ChatMessage::new("user", prompt.clone(), Some(agent.id.clone())));
         let task = TaskRun::new(title.clone(), prompt.clone(), Some(agent.id.clone()), None);
         if let Err(e) = self.db.insert_task(&task) {
             self.status_line = format!("Failed to insert task: {e}");
@@ -520,6 +603,84 @@ impl JanusApp {
         self.selected_task_id = Some(task.id);
         self.selected_agent_id = Some(agent_id);
         self.refresh();
+    }
+
+    fn send_chat(&mut self) {
+        let prompt = self.chat_input.trim().to_string();
+        if prompt.is_empty() {
+            self.status_line = "Chat message is empty.".to_string();
+            return;
+        }
+        let agent = if let Some(a) = self.selected_agent() { a.clone() } else {
+            match self.resolve_dispatch_agent() { Ok(a) => a, Err(e) => { self.status_line = format!("No agent: {e}"); return; } }
+        };
+        let title = prompt.lines().next().unwrap_or("Chat").chars().take(60).collect::<String>();
+        let _ = self.db.insert_chat_message(&ChatMessage::new("user", prompt.clone(), Some(agent.id.clone())));
+        let task = TaskRun::new(title.clone(), prompt.clone(), Some(agent.id.clone()), None);
+        if let Err(e) = self.db.insert_task(&task) { self.status_line = format!("Failed to queue chat task: {e}"); return; }
+        let _ = self.db.insert_event(&EventRecord::new(Some(task.id.clone()), Some(agent.id.clone()), "info", format!("Chat dispatched: {title}")));
+        let _ = self.db.update_agent_status(&agent.id, &AgentStatus::Running);
+        let db = Arc::clone(&self.db);
+        let task_id = task.id.clone();
+        let agent_id = agent.id.clone();
+        std::thread::spawn(move || { run_task(db, task_id, agent_id); });
+        self.chat_input.clear();
+        self.selected_task_id = Some(task.id);
+        self.selected_agent_id = Some(agent.id);
+        self.status_line = format!("Sent to '{}'.", agent.name);
+        self.refresh();
+    }
+
+    fn create_schedule(&mut self) {
+        let name = self.new_schedule_name.trim().to_string();
+        let prompt = self.new_schedule_prompt.trim().to_string();
+        if name.is_empty() || prompt.is_empty() {
+            self.status_line = "Schedule name and prompt are required.".to_string();
+            return;
+        }
+        let mins = self.new_schedule_every_mins.max(1);
+        let cron = format!("every:{}m", mins);
+        let agent_id = if self.new_schedule_agent_id.trim().is_empty() { self.selected_agent_id.clone() } else { Some(self.new_schedule_agent_id.clone()) };
+        let sched = Schedule::new(name.clone(), prompt, agent_id, cron);
+        match self.db.insert_schedule(&sched) {
+            Ok(()) => { self.status_line = format!("Schedule '{name}' created ({mins}m)."); self.new_schedule_name.clear(); self.new_schedule_prompt.clear(); self.refresh(); }
+            Err(e) => self.status_line = format!("Failed to create schedule: {e}"),
+        }
+    }
+
+    fn run_schedule_now(&mut self, sched: &Schedule) {
+        let agent_id = sched.agent_id.clone().or_else(|| self.selected_agent_id.clone());
+        let agent = match agent_id.and_then(|id| self.db.get_agent(&id).ok().flatten()) {
+            Some(a) => a,
+            None => match self.resolve_dispatch_agent() { Ok(a) => a, Err(e) => { self.status_line = format!("Schedule run failed: {e}"); return; } }
+        };
+        let title = format!("[sched] {}", sched.name);
+        let _ = self.db.insert_chat_message(&ChatMessage::new("user", format!("[schedule:{}] {}", sched.name, sched.prompt), Some(agent.id.clone())));
+        let task = TaskRun::new(title.clone(), sched.prompt.clone(), Some(agent.id.clone()), None);
+        if let Err(e) = self.db.insert_task(&task) { self.status_line = format!("Schedule task insert failed: {e}"); return; }
+        let _ = self.db.update_agent_status(&agent.id, &AgentStatus::Running);
+        let _ = self.db.insert_event(&EventRecord::new(Some(task.id.clone()), Some(agent.id.clone()), "info", format!("Schedule fired: {}", sched.name)));
+        let _ = self.db.mark_schedule_run(&sched.id);
+        let db = Arc::clone(&self.db);
+        let task_id = task.id.clone(); let aid = agent.id.clone();
+        std::thread::spawn(move || { run_task(db, task_id, aid); });
+        self.status_line = format!("Schedule '{}' dispatched to {}.", sched.name, agent.name);
+        self.refresh();
+    }
+
+    fn tick_schedules(&mut self) {
+        let now = chrono::Utc::now();
+        let schedules = self.schedules.clone();
+        for s in schedules.iter().filter(|s| s.enabled) {
+            let mins = s.cron.strip_prefix("every:").and_then(|v| v.strip_suffix('m')).and_then(|n| n.parse::<i64>().ok()).unwrap_or(30);
+            let due = match s.last_run_at {
+                Some(last) => now - last >= chrono::Duration::minutes(mins),
+                None => true,
+            };
+            if due {
+                self.run_schedule_now(s);
+            }
+        }
     }
 
     fn create_vault(&mut self) {
@@ -675,6 +836,22 @@ impl JanusApp {
         }
     }
 
+    fn unlink_agent_vault(&mut self, agent_id: &str, vault_id: &str) {
+        match self.db.unlink_agent_vault(agent_id, vault_id) {
+            Ok(()) => {
+                let _ = self.db.insert_event(&EventRecord::new(
+                    None,
+                    Some(agent_id.to_string()),
+                    "info",
+                    "Unlinked agent from vault".to_string(),
+                ));
+                self.status_line = "Unlinked agent from vault.".to_string();
+                self.refresh();
+            }
+            Err(e) => self.status_line = format!("Failed to unlink: {e}"),
+        }
+    }
+
     fn selected_agent(&self) -> Option<&Agent> {
         let id = self.selected_agent_id.as_ref()?;
         self.agents.iter().find(|a| &a.id == id)
@@ -775,6 +952,27 @@ impl JanusApp {
                 .color(Color32::from_rgb(185, 185, 185)),
             );
             ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.small_button("Groq preset").clicked() {
+                    self.onboard_provider_name = "Groq (OpenAI-compatible)".to_string();
+                    self.onboard_base_url = "https://api.groq.com/openai/v1".to_string();
+                    self.onboard_auth_ref = "env:GROQ_API_KEY".to_string();
+                    self.onboard_model_id = "openai/gpt-oss-20b".to_string();
+                }
+                if ui.small_button("OpenAI preset").clicked() {
+                    self.onboard_provider_name = "OpenAI".to_string();
+                    self.onboard_base_url = "https://api.openai.com/v1".to_string();
+                    self.onboard_auth_ref = "env:OPENAI_API_KEY".to_string();
+                    self.onboard_model_id = "gpt-4o-mini".to_string();
+                }
+                if ui.small_button("Gemini preset").clicked() {
+                    self.onboard_provider_name = "Gemini (OpenAI-compatible)".to_string();
+                    self.onboard_base_url = "https://generativelanguage.googleapis.com/v1beta/openai".to_string();
+                    self.onboard_auth_ref = "env:GEMINI_API_KEY".to_string();
+                    self.onboard_model_id = "gemini-2.0-flash".to_string();
+                }
+            });
+            ui.add_space(6.0);
 
             egui::Grid::new("onboarding_provider_grid")
                 .num_columns(2)
@@ -1087,6 +1285,38 @@ impl JanusApp {
                             }
                         });
 
+                        let link_map: Vec<(String, String, String, String)> = self
+                            .agent_vault_links
+                            .iter()
+                            .map(|l| {
+                                let an = self
+                                    .agents
+                                    .iter()
+                                    .find(|a| a.id == l.agent_id)
+                                    .map(|a| a.name.clone())
+                                    .unwrap_or_else(|| short_id(&l.agent_id));
+                                let vn = self
+                                    .vaults
+                                    .iter()
+                                    .find(|v| v.id == l.vault_id)
+                                    .map(|v| v.name.clone())
+                                    .unwrap_or_else(|| short_id(&l.vault_id));
+                                (an, vn, l.agent_id.clone(), l.vault_id.clone())
+                            })
+                            .collect();
+                        if !link_map.is_empty() {
+                            ui.add_space(4.0);
+                            ui.label(RichText::new("Access map (agent → vault)").small().color(Color32::from_rgb(160,160,160)));
+                            for (an, vn, aid, vid) in &link_map {
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new(format!("{an} → {vn}")).small());
+                                    if ui.small_button("×").on_hover_text("Unlink").clicked() {
+                                        self.unlink_agent_vault(aid, vid);
+                                    }
+                                });
+                            }
+                        }
+
                         ui.add_space(4.0);
                         egui::ScrollArea::vertical()
                             .id_salt("vaults_scroll")
@@ -1227,7 +1457,8 @@ impl JanusApp {
                             frame.show(ui, |ui| {
                                 ui.horizontal(|ui| {
                                     let is_selected = self.selected_agent_id.as_deref() == Some(agent.id.as_str());
-                                    if ui.selectable_label(is_selected, RichText::new(&agent.name).strong().size(16.0)).clicked() {
+                                    let icon = agent_icon(&agent.name);
+                                    if ui.selectable_label(is_selected, RichText::new(format!("{icon} {}", agent.name)).strong().size(16.0)).clicked() {
                                         self.selected_agent_id = Some(agent.id.clone());
                                         self.refresh();
                                     }
@@ -1280,194 +1511,222 @@ impl JanusApp {
                         }
                     });
 
-                // Right: tasks
-                cols[1].heading("Task Feed");
+                // Right: tabs (tasks / chat / schedules)
+                cols[1].horizontal(|ui| {
+                    ui.selectable_value(&mut self.right_tab, RightTab::Tasks, "Tasks");
+                    ui.selectable_value(&mut self.right_tab, RightTab::Chat, "Chat");
+                    ui.selectable_value(&mut self.right_tab, RightTab::Schedules, "Schedules");
+                });
                 cols[1].add_space(4.0);
-                egui::ScrollArea::vertical()
-                    .id_salt("tasks_scroll")
-                    .auto_shrink([false, false])
-                    .show(&mut cols[1], |ui| {
-                        if self.tasks.is_empty() {
-                            ui.label(
-                                RichText::new("No tasks yet. Dispatch one below.")
-                                    .color(Color32::from_rgb(150, 150, 150)),
-                            );
-                        }
 
-                        let tasks_snapshot: Vec<TaskRun> = self.tasks.clone();
-                        let mut selected: Option<String> = self.selected_task_id.clone();
-
-                        for task in &tasks_snapshot {
-                            let is_selected = selected.as_deref() == Some(task.id.as_str());
-                            let frame = egui::Frame::group(ui.style())
-                                .fill(if is_selected {
-                                    Color32::from_rgb(38, 46, 62)
-                                } else {
-                                    Color32::from_rgb(28, 30, 36)
-                                })
-                                .stroke(egui::Stroke::new(
-                                    if is_selected { 1.5 } else { 1.0 },
-                                    if is_selected {
-                                        Color32::from_rgb(100, 160, 255)
-                                    } else {
-                                        Color32::from_rgb(55, 60, 72)
-                                    },
-                                ));
-                            frame.show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    let title = if task.title.trim().is_empty() {
-                                        "(untitled task)"
-                                    } else {
-                                        &task.title
-                                    };
-                                    if ui
-                                        .selectable_label(is_selected, RichText::new(title).strong())
-                                        .clicked()
-                                    {
-                                        if is_selected {
-                                            selected = None;
-                                        } else {
-                                            selected = Some(task.id.clone());
+                match self.right_tab {
+                    RightTab::Tasks => {
+                        egui::ScrollArea::vertical()
+                            .id_salt("tasks_scroll")
+                            .auto_shrink([false, false])
+                            .max_height(420.0)
+                            .show(&mut cols[1], |ui| {
+                                if self.tasks.is_empty() {
+                                    ui.label(RichText::new("No tasks yet. Dispatch one below.").color(Color32::from_rgb(150, 150, 150)));
+                                }
+                                let tasks_snapshot: Vec<TaskRun> = self.tasks.clone();
+                                let mut selected: Option<String> = self.selected_task_id.clone();
+                                for task in &tasks_snapshot {
+                                    let is_selected = selected.as_deref() == Some(task.id.as_str());
+                                    let frame = egui::Frame::group(ui.style())
+                                        .fill(if is_selected { Color32::from_rgb(38, 46, 62) } else { Color32::from_rgb(28, 30, 36) })
+                                        .stroke(egui::Stroke::new(if is_selected { 1.5 } else { 1.0 }, if is_selected { Color32::from_rgb(100, 160, 255) } else { Color32::from_rgb(55, 60, 72) }));
+                                    frame.show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            let title = if task.title.trim().is_empty() { "(untitled task)" } else { &task.title };
+                                            if ui.selectable_label(is_selected, RichText::new(title).strong()).clicked() {
+                                                selected = if is_selected { None } else { Some(task.id.clone()) };
+                                            }
+                                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| { task_status_badge(ui, &task.status); });
+                                        });
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.label(RichText::new(format!("id: {}", short_id(&task.id))).small().color(Color32::from_rgb(130, 130, 130)));
+                                            if let Some(agent_id) = &task.agent_id {
+                                                ui.label(RichText::new(format!("agent: {}", short_id(agent_id))).small().color(Color32::from_rgb(150, 190, 230)));
+                                            }
+                                            ui.label(RichText::new(task.created_at.format("%Y-%m-%d %H:%M:%S UTC").to_string()).small().color(Color32::from_rgb(140, 140, 140)));
+                                        });
+                                    });
+                                    ui.add_space(4.0);
+                                }
+                                self.selected_task_id = selected;
+                                if let Some(task_id) = &self.selected_task_id {
+                                    if let Some(task) = tasks_snapshot.iter().find(|t| &t.id == task_id) {
+                                        ui.add_space(8.0);
+                                        ui.separator();
+                                        ui.add_space(4.0);
+                                        ui.label(RichText::new("Task Detail").strong());
+                                        ui.label(RichText::new(format!("Title: {}", task.title)).strong());
+                                        ui.label(RichText::new(format!("Status: {}", task_status_label(&task.status))).color(task_status_color(&task.status)));
+                                        ui.label(RichText::new("Prompt:").color(Color32::from_rgb(170, 170, 170)));
+                                        egui::ScrollArea::vertical().id_salt("task_prompt_scroll").max_height(100.0).show(ui, |ui| {
+                                            ui.add(egui::TextEdit::multiline(&mut task.prompt.clone()).desired_rows(4).desired_width(f32::INFINITY).interactive(false));
+                                        });
+                                        if let Some(output) = &task.output {
+                                            ui.add_space(4.0);
+                                            ui.label(RichText::new("Output:").color(Color32::from_rgb(140, 210, 140)));
+                                            egui::ScrollArea::vertical().id_salt("task_output_scroll").max_height(160.0).show(ui, |ui| {
+                                                ui.add(egui::TextEdit::multiline(&mut output.clone()).desired_rows(6).desired_width(f32::INFINITY).interactive(false));
+                                            });
+                                        }
+                                        if let Some(error) = &task.error {
+                                            ui.add_space(4.0);
+                                            ui.label(RichText::new("Error:").color(Color32::from_rgb(230, 110, 110)));
+                                            egui::ScrollArea::vertical().id_salt("task_error_scroll").max_height(120.0).show(ui, |ui| {
+                                                ui.add(egui::TextEdit::multiline(&mut error.clone()).desired_rows(4).desired_width(f32::INFINITY).interactive(false));
+                                            });
                                         }
                                     }
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            task_status_badge(ui, &task.status);
-                                        },
-                                    );
-                                });
+                                }
+                            });
+                    }
+                    RightTab::Chat => {
+                        let agent_name = self.selected_agent().map(|a| a.name.clone()).unwrap_or_else(|| "(select agent)".to_string());
+                        cols[1].label(RichText::new(format!("Chat / thread — {agent_name}")).small().color(Color32::from_rgb(170,170,170)));
+                        egui::ScrollArea::vertical().id_salt("chat_scroll").max_height(320.0).stick_to_bottom(true).show(&mut cols[1], |ui| {
+                            if self.chat_messages.is_empty() {
+                                ui.label(RichText::new("No messages yet. Use the prompt bar or chat box below.").color(Color32::from_rgb(140,140,140)));
+                            }
+                            for m in &self.chat_messages.clone() {
+                                let (label, color) = match m.role.as_str() {
+                                    "user" => ("You", Color32::from_rgb(140, 200, 255)),
+                                    "assistant" => ("Agent", Color32::from_rgb(140, 230, 160)),
+                                    _ => (m.role.as_str(), Color32::from_rgb(200,200,200)),
+                                };
                                 ui.horizontal_wrapped(|ui| {
-                                    ui.label(
-                                        RichText::new(format!("id: {}", short_id(&task.id)))
-                                            .small()
-                                            .color(Color32::from_rgb(130, 130, 130)),
-                                    );
-                                    if let Some(agent_id) = &task.agent_id {
-                                        ui.label(
-                                            RichText::new(format!("agent: {}", short_id(agent_id)))
-                                                .small()
-                                                .color(Color32::from_rgb(150, 190, 230)),
-                                        );
-                                    }
-                                    ui.label(
-                                        RichText::new(task.created_at.format("%Y-%m-%d %H:%M:%S UTC").to_string())
-                                            .small()
-                                            .color(Color32::from_rgb(140, 140, 140)),
-                                    );
+                                    ui.label(RichText::new(format!("{label}:")).strong().color(color));
+                                    ui.label(RichText::new(m.content.clone()));
                                 });
-                            });
-                            ui.add_space(4.0);
-                        }
-
-                        self.selected_task_id = selected;
-
-                        if let Some(task_id) = &self.selected_task_id {
-                            if let Some(task) = tasks_snapshot.iter().find(|t| &t.id == task_id) {
-                                ui.add_space(8.0);
-                                ui.separator();
                                 ui.add_space(4.0);
-                                ui.label(RichText::new("Task Detail").strong());
-                                ui.label(RichText::new(format!("Title: {}", task.title)).strong());
-                                ui.label(
-                                    RichText::new(format!("Status: {}", task_status_label(&task.status)))
-                                        .color(task_status_color(&task.status)),
-                                );
-                                ui.label(RichText::new("Prompt:").color(Color32::from_rgb(170, 170, 170)));
-                                egui::ScrollArea::vertical()
-                                    .id_salt("task_prompt_scroll")
-                                    .max_height(100.0)
-                                    .show(ui, |ui| {
-                                        ui.add(
-                                            egui::TextEdit::multiline(&mut task.prompt.clone())
-                                                .desired_rows(4)
-                                                .desired_width(f32::INFINITY)
-                                                .interactive(false),
-                                        );
+                            }
+                        });
+                        cols[1].add_space(6.0);
+                        cols[1].label(RichText::new("Send message (persisted + dispatched as task)").small().color(Color32::from_rgb(150,150,150)));
+                        cols[1].add(egui::TextEdit::multiline(&mut self.chat_input).desired_rows(3).desired_width(f32::INFINITY).hint_text("Message selected agent..."));
+                        cols[1].horizontal(|ui| {
+                            if ui.button("Send Chat").clicked() { self.send_chat(); }
+                            if ui.button("Clear").clicked() { self.chat_input.clear(); }
+                        });
+                    }
+                    RightTab::Schedules => {
+                        cols[1].label(RichText::new("Cron/interval schedules (runs while app/node is running)").small().color(Color32::from_rgb(170,170,170)));
+                        egui::ScrollArea::vertical().id_salt("sched_scroll").max_height(220.0).show(&mut cols[1], |ui| {
+                            if self.schedules.is_empty() {
+                                ui.label(RichText::new("No schedules yet.").color(Color32::from_rgb(140,140,140)));
+                            }
+                            let scheds = self.schedules.clone();
+                            for s in &scheds {
+                                let frame = egui::Frame::group(ui.style()).fill(Color32::from_rgb(28,30,36)).stroke(egui::Stroke::new(1.0, Color32::from_rgb(55,60,72)));
+                                frame.show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.label(RichText::new(&s.name).strong());
+                                        ui.label(RichText::new(if s.enabled { "enabled" } else { "paused" }).small().color(if s.enabled { Color32::from_rgb(120,210,140) } else { Color32::from_rgb(200,170,90) }));
+                                        ui.label(RichText::new(&s.cron).small().color(Color32::from_rgb(150,190,230)));
                                     });
-
-                                if let Some(output) = &task.output {
-                                    ui.add_space(4.0);
-                                    ui.label(RichText::new("Output:").color(Color32::from_rgb(140, 210, 140)));
-                                    egui::ScrollArea::vertical()
-                                        .id_salt("task_output_scroll")
-                                        .max_height(160.0)
-                                        .show(ui, |ui| {
-                                            ui.add(
-                                                egui::TextEdit::multiline(&mut output.clone())
-                                                    .desired_rows(6)
-                                                    .desired_width(f32::INFINITY)
-                                                    .interactive(false),
-                                            );
-                                        });
-                                }
-                                if let Some(error) = &task.error {
-                                    ui.add_space(4.0);
-                                    ui.label(RichText::new("Error:").color(Color32::from_rgb(230, 110, 110)));
-                                    egui::ScrollArea::vertical()
-                                        .id_salt("task_error_scroll")
-                                        .max_height(120.0)
-                                        .show(ui, |ui| {
-                                            ui.add(
-                                                egui::TextEdit::multiline(&mut error.clone())
-                                                    .desired_rows(4)
-                                                    .desired_width(f32::INFINITY)
-                                                    .interactive(false),
-                                            );
-                                        });
-                                }
+                                    ui.label(RichText::new(truncate_for_status(&s.prompt, 140)).small().color(Color32::from_rgb(180,180,180)));
+                                    if let Some(last) = s.last_run_at { ui.label(RichText::new(format!("last: {}", last.format("%Y-%m-%d %H:%M UTC"))).small().color(Color32::from_rgb(130,130,130))); }
+                                    ui.horizontal(|ui| {
+                                        if ui.small_button("Run now").clicked() { self.run_schedule_now(s); }
+                                        let toggle = if s.enabled { "Pause" } else { "Enable" };
+                                        if ui.small_button(toggle).clicked() { let _ = self.db.set_schedule_enabled(&s.id, !s.enabled); self.refresh(); }
+                                        if ui.small_button("Delete").clicked() { let _ = self.db.delete_schedule(&s.id); self.refresh(); }
+                                    });
+                                });
+                                ui.add_space(4.0);
                             }
-                        }
+                        });
+                        cols[1].add_space(6.0);
+                        cols[1].label(RichText::new("New schedule").strong());
+                        egui::Grid::new("new_schedule_grid").num_columns(2).spacing([8.0,6.0]).show(&mut cols[1], |ui| {
+                            ui.label("Name"); ui.add(egui::TextEdit::singleline(&mut self.new_schedule_name).desired_width(f32::INFINITY)); ui.end_row();
+                            ui.label("Every (min)"); ui.add(egui::DragValue::new(&mut self.new_schedule_every_mins).range(1..=10080)); ui.end_row();
+                            ui.label("Prompt"); ui.add(egui::TextEdit::multiline(&mut self.new_schedule_prompt).desired_rows(3).desired_width(f32::INFINITY)); ui.end_row();
+                        });
+                        if cols[1].button("Add Schedule").clicked() { self.create_schedule(); }
+                        cols[1].add_space(4.0);
+                        cols[1].label(RichText::new("For VPS: keep Janus node running (systemd) to execute due schedules.").small().color(Color32::from_rgb(140,140,140)));
+                    }
+                }
 
-                        // Selected agent sidebar/detail (thinking/output/logs)
-                        ui.add_space(10.0);
-                        ui.separator();
-                        ui.add_space(4.0);
-                        ui.label(RichText::new("Selected Agent / Output").strong());
-                        if let Some(agent) = self.selected_agent() {
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label(RichText::new(&agent.name).strong());
-                                status_badge(ui, &agent.status);
-                                if let Some(model) = &agent.model_id {
-                                    ui.label(RichText::new(format!("model: {model}")).small().color(Color32::from_rgb(150, 190, 230)));
-                                }
-                            });
-                            let linked: Vec<String> = self.agent_vault_links.iter()
-                                .filter(|l| l.agent_id == agent.id)
-                                .filter_map(|l| self.vaults.iter().find(|v| v.id == l.vault_id).map(|v| v.name.clone()))
-                                .collect();
-                            if !linked.is_empty() {
-                                ui.label(RichText::new(format!("vault access: {}", linked.join(", "))).small().color(Color32::from_rgb(150, 180, 230)));
-                            }
-                            ui.add_space(4.0);
-                            ui.label(RichText::new("Recent output / thinking").small().color(Color32::from_rgb(170,170,170)));
-                            egui::ScrollArea::vertical().id_salt("agent_output_scroll").max_height(140.0).show(ui, |ui| {
-                                if self.selected_agent_tasks.is_empty() {
-                                    ui.label(RichText::new("No tasks for this agent yet.").small().color(Color32::from_rgb(140,140,140)));
-                                }
-                                for t in &self.selected_agent_tasks {
-                                    ui.label(RichText::new(format!("[{}] {}", task_status_label(&t.status), t.title)).small().strong());
-                                    if let Some(out) = &t.output {
-                                        ui.label(RichText::new(truncate_for_status(out, 500)).small());
-                                    } else if let Some(err) = &t.error {
-                                        ui.label(RichText::new(format!("error: {}", truncate_for_status(err, 300))).small().color(Color32::from_rgb(230,110,110)));
-                                    } else {
-                                        ui.label(RichText::new("(no output yet)").small().color(Color32::from_rgb(140,140,140)));
-                                    }
-                                    ui.add_space(2.0);
-                                }
-                            });
-                            ui.add_space(4.0);
-                            ui.label(RichText::new("Recent logs").small().color(Color32::from_rgb(170,170,170)));
-                            egui::ScrollArea::vertical().id_salt("agent_logs_scroll").max_height(100.0).show(ui, |ui| {
-                                for ev in &self.selected_agent_events {
-                                    ui.label(RichText::new(format!("{} [{}] {}", ev.created_at.format("%H:%M:%S"), ev.level, ev.message)).small());
-                                }
-                            });
-                        } else {
-                            ui.label(RichText::new("Select an agent to see output/logs.").color(Color32::from_rgb(140,140,140)));
+                cols[1].add_space(10.0);
+                cols[1].separator();
+                cols[1].add_space(4.0);
+                cols[1].label(RichText::new("Selected Agent / Output").strong());
+                if let Some(agent) = self.selected_agent().cloned() {
+                    cols[1].horizontal_wrapped(|ui| {
+                        ui.label(RichText::new(format!("{} {}", agent_icon(&agent.name), agent.name)).strong());
+                        status_badge(ui, &agent.status);
+                        if let Some(model) = &agent.model_id {
+                            ui.label(RichText::new(format!("model: {model}")).small().color(Color32::from_rgb(150, 190, 230)));
                         }
                     });
+                    let models_snapshot = self.models.clone();
+                    let current_model = agent.model_id.clone();
+                    let mut picked_model: Option<String> = None;
+                    cols[1].horizontal(|ui| {
+                        ui.label(RichText::new("Model:").small());
+                        egui::ComboBox::from_id_salt("agent_model_assign_combo")
+                            .selected_text(current_model.clone().unwrap_or_else(|| "(no model)".to_string()))
+                            .show_ui(ui, |ui| {
+                                if ui
+                                    .selectable_label(current_model.is_none(), "(no model)")
+                                    .clicked()
+                                {
+                                    picked_model = Some(String::new());
+                                }
+                                for m in &models_snapshot {
+                                    let selected = current_model.as_deref() == Some(m.model_id.as_str());
+                                    if ui.selectable_label(selected, &m.model_id).clicked() {
+                                        picked_model = Some(m.model_id.clone());
+                                    }
+                                }
+                            });
+                    });
+                    if let Some(picked) = picked_model {
+                        self.assign_agent_model(&agent.id, &picked);
+                    }
+                    let linked: Vec<String> = self.agent_vault_links.iter()
+                        .filter(|l| l.agent_id == agent.id)
+                        .filter_map(|l| self.vaults.iter().find(|v| v.id == l.vault_id).map(|v| v.name.clone()))
+                        .collect();
+                    if !linked.is_empty() {
+                        cols[1].label(RichText::new(format!("vault access: {}", linked.join(", "))).small().color(Color32::from_rgb(150, 180, 230)));
+                    }
+                    cols[1].add_space(4.0);
+                    cols[1].label(RichText::new("Recent output / thinking").small().color(Color32::from_rgb(170,170,170)));
+                    let tasks = self.selected_agent_tasks.clone();
+                    egui::ScrollArea::vertical().id_salt("agent_output_scroll").max_height(140.0).show(&mut cols[1], |ui| {
+                        if tasks.is_empty() {
+                            ui.label(RichText::new("No tasks for this agent yet.").small().color(Color32::from_rgb(140,140,140)));
+                        }
+                        for t in &tasks {
+                            ui.label(RichText::new(format!("[{}] {}", task_status_label(&t.status), t.title)).small().strong());
+                            if let Some(out) = &t.output {
+                                ui.label(RichText::new(truncate_for_status(out, 500)).small());
+                            } else if let Some(err) = &t.error {
+                                ui.label(RichText::new(format!("error: {}", truncate_for_status(err, 300))).small().color(Color32::from_rgb(230,110,110)));
+                            } else {
+                                ui.label(RichText::new("(no output yet)").small().color(Color32::from_rgb(140,140,140)));
+                            }
+                            ui.add_space(2.0);
+                        }
+                    });
+                    cols[1].add_space(4.0);
+                    cols[1].label(RichText::new("Recent logs").small().color(Color32::from_rgb(170,170,170)));
+                    let events = self.selected_agent_events.clone();
+                    egui::ScrollArea::vertical().id_salt("agent_logs_scroll").max_height(100.0).show(&mut cols[1], |ui| {
+                        for ev in &events {
+                            ui.label(RichText::new(format!("{} [{}] {}", ev.created_at.format("%H:%M:%S"), ev.level, ev.message)).small());
+                        }
+                    });
+                } else {
+                    cols[1].label(RichText::new("Select an agent to see output/logs.").color(Color32::from_rgb(140,140,140)));
+                }
             });
         });
     }
@@ -1477,6 +1736,7 @@ impl eframe::App for JanusApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_voice_result();
         self.refresh_if_due();
+        self.tick_schedules();
         let alt_space = ctx.input(|i| i.key_pressed(egui::Key::Space) && i.modifiers.alt);
         if alt_space && !self.voice_busy {
             self.start_voice_capture();
@@ -1486,6 +1746,70 @@ impl eframe::App for JanusApp {
         self.render_top(ctx);
         self.render_bottom(ctx);
         self.render_central(ctx);
+    }
+}
+
+pub(crate) fn node_loop(db: Arc<Db>, once: bool) -> Result<(), String> {
+    loop {
+        let now = chrono::Utc::now();
+        let schedules = db.list_schedules().map_err(|e| format!("list schedules: {e}"))?;
+        for s in schedules.into_iter().filter(|s| s.enabled) {
+            let mins = s
+                .cron
+                .strip_prefix("every:")
+                .and_then(|v| v.strip_suffix('m'))
+                .and_then(|n| n.parse::<i64>().ok())
+                .unwrap_or(30);
+            let due = match s.last_run_at {
+                Some(last) => now - last >= chrono::Duration::minutes(mins),
+                None => true,
+            };
+            if !due {
+                continue;
+            }
+            let agent = s
+                .agent_id
+                .as_deref()
+                .and_then(|id| db.get_agent(id).ok().flatten())
+                .or_else(|| {
+                    db.list_agents().ok().and_then(|v| {
+                        v.into_iter()
+                            .find(|a| a.name.eq_ignore_ascii_case("orchestrator"))
+                            .or_else(|| None)
+                    })
+                });
+            let Some(agent) = agent else { continue };
+            let title = format!("[sched] {}", s.name);
+            let task = TaskRun::new(title, s.prompt.clone(), Some(agent.id.clone()), None);
+            if db.insert_task(&task).is_err() {
+                continue;
+            }
+            let _ = db.insert_chat_message(&ChatMessage::new(
+                "user",
+                format!("[schedule:{}] {}", s.name, s.prompt),
+                Some(agent.id.clone()),
+            ));
+            let _ = db.update_agent_status(&agent.id, &AgentStatus::Running);
+            let _ = db.insert_event(&EventRecord::new(
+                Some(task.id.clone()),
+                Some(agent.id.clone()),
+                "info",
+                format!("Schedule fired (node): {}", s.name),
+            ));
+            let _ = db.mark_schedule_run(&s.id);
+            let db2 = Arc::clone(&db);
+            let tid = task.id.clone();
+            let aid = agent.id.clone();
+            if once {
+                run_task(db2, tid, aid);
+            } else {
+                std::thread::spawn(move || run_task(db2, tid, aid));
+            }
+        }
+        if once {
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_secs(15));
     }
 }
 
@@ -1505,6 +1829,7 @@ fn run_task(db: Arc<Db>, task_id: String, agent_id: String) {
         Ok(output) => {
             let _ = db.update_task(&task_id, &TaskStatus::Completed, Some(&output), None);
             let _ = db.update_agent_status(&agent_id, &AgentStatus::Idle);
+            let _ = db.insert_chat_message(&ChatMessage::new("assistant", output.clone(), Some(agent_id.clone())));
             let _ = db.insert_event(&EventRecord::new(
                 Some(task_id.clone()),
                 Some(agent_id.clone()),
@@ -1515,6 +1840,7 @@ fn run_task(db: Arc<Db>, task_id: String, agent_id: String) {
         Err(err) => {
             let _ = db.update_task(&task_id, &TaskStatus::Failed, None, Some(&err));
             let _ = db.update_agent_status(&agent_id, &AgentStatus::Idle);
+            let _ = db.insert_chat_message(&ChatMessage::new("assistant", format!("Error: {err}"), Some(agent_id.clone())));
             let _ = db.insert_event(&EventRecord::new(
                 Some(task_id.clone()),
                 Some(agent_id.clone()),
@@ -1828,6 +2154,29 @@ fn status_label(status: &AgentStatus) -> &'static str {
 
 fn short_id(id: &str) -> String {
     id.chars().take(8).collect()
+}
+
+fn agent_icon(name: &str) -> &'static str {
+    let n = name.to_ascii_lowercase();
+    if n.contains("orchestrator") {
+        "🧭"
+    } else if n.contains("mimo") {
+        "🦙"
+    } else if n.contains("nemotron") {
+        "⚡"
+    } else if n.contains("muse") {
+        "🎭"
+    } else if n.contains("claude") {
+        "✳"
+    } else if n.contains("gemini") {
+        "✦"
+    } else if n.contains("grok") {
+        "𝕏"
+    } else if n.contains("chatgpt") || n.contains("openai") {
+        "◎"
+    } else {
+        "🤖"
+    }
 }
 
 fn truncate_for_status(s: &str, max: usize) -> String {
